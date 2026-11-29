@@ -31,6 +31,14 @@ jobs:
           npm install
           node node_modules/playwright-core/cli.js install chromium
 
+      # 验证码 OCR 依赖：ocr/recognize.py 用 onnxruntime 跑 captcha-ctc.onnx
+      # （订单确认页的 4 位数字验证码门禁，详见 ocr/recognize.py 注释）
+      - name: 安装 Python OCR 依赖
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install onnxruntime pillow numpy
+
       - name: 运行领取脚本
         id: claim
         env:
