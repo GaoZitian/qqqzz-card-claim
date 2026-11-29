@@ -6,3 +6,6 @@ __pycache__/
 
 # 本地运行产生的结果目录
 results/
+
+# 验证码 OCR 调试截图（KEEP_CAPTCHA=1 时生成）
+ocr/debug-captcha-*.png

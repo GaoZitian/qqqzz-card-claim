@@ -39,6 +39,7 @@ const { chromium } = require('playwright-core');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawnSync } = require('child_process');
 const { loadConfig } = require('./config');
 const { createNotifier } = require('./notify');
 const { buildReport, meta } = require('./report');
@@ -134,6 +135,19 @@ function findChrome() {
     const envPath = process.env.CHROME_EXECUTABLE;
     if (envPath && fs.existsSync(envPath)) return envPath;
 
+    // 系统安装的 Chrome（ms-playwright 缓存被系统清理后仍可用）
+    const systemChrome = [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        '/usr/bin/google-chrome',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+    ];
+    for (const c of systemChrome) {
+        if (fs.existsSync(c)) return c;
+    }
+
     const roots = [
         process.env.PLAYWRIGHT_BROWSERS_PATH,
         path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
@@ -168,6 +182,202 @@ function findChrome() {
         }
     }
     return null;
+}
+
+// ============================================================
+// 验证码 OCR（4 位数字图片验证码门禁，2026-11 实测）
+//
+// 门禁行为：订单确认页有「安全验证：输入 4 位数字」。
+//   - 不填验证码 → 前端拦截，完全不发 /api/add
+//   - 填错 → 发 /api/add，返回「名额不足」（服务端混淆，与额度限制同句）
+//   - 填对 → 发 /api/add，返回 code:200 订单创建成功
+// 判据只有正向（订单创建成功），负向 msg 无法区分验证码错 vs 额度限制。
+//
+// OCR 方案：ocr/recognize.py（ONNX CTC 模型 captcha-ctc.onnx）
+//   命中率约 40% Top-1 / 60% Top-3 → 用「候选池 + 刷新码重试」策略。
+// ============================================================
+
+/** 定位 OCR 识别脚本和模型（ocr/ 子目录） */
+function ocrPaths() {
+    const script = path.join(__dirname, 'ocr', 'recognize.py');
+    const model = path.join(__dirname, 'ocr', 'captcha-ctc.onnx');
+    return { script, model, ok: fs.existsSync(script) && fs.existsSync(model) };
+}
+
+/**
+ * 用 recognize.py 识别验证码图，返回候选数组 [{code, conf}, ...]
+ * 失败返回 []。
+ *
+ * 解释器可用 PYTHON_BIN 环境变量覆盖（默认 python3）。
+ * CI 用 actions/setup-python 装好 Python + onnxruntime；本地若 python3 无
+ * onnxruntime 依赖，用 PYTHON_BIN=/usr/local/bin/python3 之类指定。
+ */
+function recognizeCaptcha(imagePath) {
+    const { script, ok } = ocrPaths();
+    if (!ok) {
+        log(`   ⚠️ OCR 脚本/模型缺失（${path.join(__dirname, 'ocr')}），无法识别验证码`);
+        return [];
+    }
+    const pythonBin = (process.env.PYTHON_BIN || 'python3').trim() || 'python3';
+    try {
+        const r = spawnSync(pythonBin, [script, imagePath, '--top', '3'], {
+            encoding: 'utf8',
+            timeout: 25000,
+        });
+        if (r.error) {
+            log(`   ⚠️ 启动 OCR 失败（${pythonBin}）：${r.error.message}`);
+            return [];
+        }
+        if (r.status !== 0) {
+            log(`   ⚠️ recognize.py 退出码 ${r.status}: ${(r.stderr || '').slice(0, 200)}`);
+            return [];
+        }
+        const out = JSON.parse(r.stdout || '{}');
+        const cands = Array.isArray(out.candidates) ? out.candidates : [];
+        if (!cands.length && out.best) cands.push({ code: out.best, conf: 0 });
+        return cands.filter((c) => /^\d{4}$/.test(c.code)).slice(0, 3);
+    } catch (e) {
+        log(`   ⚠️ OCR 识别异常: ${e.message}`);
+        return [];
+    }
+}
+
+/**
+ * 是否出现验证码门禁（订单确认页有 .captcha-input 且可截图）
+ */
+async function hasCaptchaGate(page) {
+    try {
+        const input = page.locator('.captcha-input').first();
+        const visible = await input.isVisible().catch(() => false);
+        return visible;
+    } catch (_) {
+        return false;
+    }
+}
+
+/**
+ * 取一张新的验证码图，存到临时文件，返回路径；失败返回 null。
+ *
+ * ⚠️ 关键（2026-11-29 实测）：**不能靠点击页面 img 刷新**。
+ *   - 点击 img.captcha-image 后 src 会变（时间戳更新），但**新图加载不出来**
+ *     （complete=false, naturalWidth=0），screenshot() 截到空白图（PNG 只有 ~730 字节），
+ *     OCR 候选池直接为空；连续点击还会让整个 .captcha-row 区块从 DOM 消失。
+ *   - 页面内手动改 img.src 同样加载失败。
+ *   - 但用 `context.request.get()` 直连 /api/getLoginImage **每次都成功**：
+ *     HTTP 200 + 合法 PNG（1100-1200 字节，各不相同 = 确实是新码），
+ *     响应头 X-Captcha-Token == 服务端新设的 cookie xqy_captcha_sid（每次轮换，len=32）。
+ *   - Playwright 的 context.request 与 context 共享 cookie jar → 拿码后 cookie 已是最新 token，
+ *     页面随后的 /api/add 会带上匹配的 token。
+ * 所以：验证码图直接走 API 拿，不依赖页面 img。
+ *
+ * 带 KEEP_CAPTCHA=1 时额外把图复制到 ocr/debug-captcha-<tag>.png 供人工核对。
+ */
+async function fetchCaptchaImage(context, tag) {
+    try {
+        const url = `${SITE}/api/getLoginImage?type=guestOrder&t=${Date.now()}`;
+        const res = await context.request.get(url);
+        if (!res.ok()) {
+            log(`   ⚠️ 取验证码图失败: HTTP ${res.status()}`);
+            return null;
+        }
+        const body = await res.body();
+        // PNG magic check（避免把错误页当验证码图）
+        if (!(body.length > 8 && body[0] === 0x89 && body[1] === 0x50)) {
+            log(`   ⚠️ 取验证码图返回非 PNG (${body.length} 字节)`);
+            return null;
+        }
+        const tmp = path.join(os.tmpdir(), `qzz_captcha_${Date.now()}_${tag || 'x'}.png`);
+        fs.writeFileSync(tmp, body);
+        if (process.env.KEEP_CAPTCHA) {
+            const save = path.join(__dirname, 'ocr', `debug-captcha-${tag || 'x'}.png`);
+            fs.copyFileSync(tmp, save);
+            log(`   📷 验证码图已保存: ${save}`);
+        }
+        return tmp;
+    } catch (e) {
+        log(`   ⚠️ 取验证码图异常: ${e.message}`);
+        return null;
+    }
+}
+
+/**
+ * 填验证码并点领取，返回 { add, addMsg, isQuota }。
+ * 不填验证码直接点领取 → 前端拦截不发 /api/add → add=null。
+ *
+ * 注意：只有 getLoginImage 会轮换 xqy_captcha_sid token；提交 /api/add 不轮换，
+ * 所以同一张验证码图的多个候选可以依次尝试。
+ */
+async function fillCaptchaAndClaim(page, code, qq, claimBtn, api) {
+    const input = page.locator('.captcha-input').first();
+    await input.fill(code);
+    await sleep(300);
+    api.add = null;   // 清空上一次，等本次响应
+    api.addStatus = null;
+    await claimBtn.click({ force: true });
+    // 等 /api/add 响应（最多 60s，与主流程一致）
+    let got = false;
+    for (let i = 0; i < 60; i++) {
+        await sleep(1000);
+        if (api.add) { got = true; break; }
+    }
+    const addMsg = api.add && api.add.msg ? String(api.add.msg) : '';
+    return { got, add: api.add, addMsg, isQuota: addMsg.includes('名额不足') };
+}
+
+/**
+ * 尝试用 OCR 候选池完成领取。
+ * 返回最终判定结果对象，供主流程复用。
+ *
+ * 策略：
+ *   1. 用 API 取一张新验证码图 → recognize.py → 候选池（Top-3）
+ *   2. 逐候选填码点领取：命中（code 200）即成功；失败则记录
+ *   3. 全部候选失败 → 再取一张新码（token 会轮换，旧候选作废），重试最多 OCR_MAX_ROUNDS 轮
+ *
+ * 注意：填错码与额度限制返回同一句「名额不足」，无法区分。
+ * 因此重试上限要保守（避免在真实额度限制时浪费太多请求）。
+ */
+const OCR_MAX_ROUNDS = 3;   // 最多取新码重试轮数（每轮 1 张新码，最多试 3 个候选）
+
+async function solveCaptchaAndClaim(page, context, qq, claimBtn, api) {
+    let last = { got: false, add: null, addMsg: '', isQuota: false };
+    const tried = new Set();   // 已试过的码，避免重复
+
+    for (let round = 1; round <= OCR_MAX_ROUNDS; round++) {
+        // 取新码 → 识别
+        const imgPath = await fetchCaptchaImage(context, `r${round}`);
+        if (!imgPath) {
+            log(`   ⚠️ 第 ${round} 轮：取验证码图失败`);
+            break;
+        }
+        const cands = recognizeCaptcha(imgPath);
+        try { fs.unlinkSync(imgPath); } catch (_) {}
+        if (!cands.length) {
+            log(`   ⚠️ 第 ${round} 轮：OCR 无候选，换新码重试`);
+            continue;
+        }
+        log(`   第 ${round} 轮 OCR 候选: ${cands.map((c) => `${c.code}(${c.conf})`).join(' ')}`);
+
+        for (const cand of cands) {
+            if (tried.has(cand.code)) continue;
+            tried.add(cand.code);
+            log(`   尝试验证码 ${cand.code} ...`);
+            const r = await fillCaptchaAndClaim(page, cand.code, qq, claimBtn, api);
+            last = r;
+            if (r.add && (r.add.code === 200 || r.add.succ === 1)) {
+                log(`   ✅ 验证码 ${cand.code} 命中，订单创建成功`);
+                return { ...r, status: 'success', captchaCode: cand.code };
+            }
+            log(`   ${r.got ? `✗ ${r.addMsg || '失败'}` : '未收到响应'}，尝试下一候选`);
+            // 如果没收到响应（前端仍拦截），说明该码未通过前端校验，无需等待太久
+        }
+
+        // 本轮候选全失败：下一轮会自动取新码（token 轮换，旧候选作废）
+        if (round < OCR_MAX_ROUNDS) {
+            log(`   第 ${round} 轮候选全部失败，下一轮取新码重试...`);
+            await sleep(1000);
+        }
+    }
+    return last;
 }
 
 async function main() {
@@ -328,24 +538,40 @@ async function main() {
                 log('   ⚠️ 预览响应超时（站点响应偏慢），继续尝试领取');
             }
 
-            // --- 4. 点免费领取 ---
-            log('步骤 4: 点击「免费领取」...');
+            // --- 4. 检测验证码门禁 → 分流 ---
+            // 订单确认页有「安全验证：输入 4 位数字」门禁（2026-11 实测）。
+            //   - 无门禁：直接点领取（原流程）
+            //   - 有门禁：截图 → OCR 识别 → 填码 → 点领取 → 失败刷新重试
+            // 注意：不填验证码 → 前端拦截不发 /api/add；填错 → 返回「名额不足」（与额度限制同句）。
             const claimBtn = page.locator('button', { hasText: '免费领取' }).first();
             await claimBtn.waitFor({ state: 'visible', timeout: 15000 });
             await sleep(400);
-            await claimBtn.click({ force: true });
 
-            // --- 5. 等结果 ---
-            // 站点 /api/add 响应实测可达 10-20 秒（与 PreviewPrice 同量级的延迟），
-            // 之前只等 30 秒且不区分「超时」与「真失败」，会把慢响应误报成「领取失败 null」。
-            log('步骤 5: 等待服务器响应...');
-            let addGot = false;
-            for (let i = 0; i < 60; i++) {   // 最多等 60 秒
-                await sleep(1000);
-                if (api.add) { addGot = true; break; }
-            }
-            if (!addGot) {
-                log(`   ⚠️ 等待 ${60} 秒仍未收到 /api/add 响应（站点响应超时）`);
+            let captchaGate = false;
+            try {
+                captchaGate = await hasCaptchaGate(page);
+            } catch (_) { captchaGate = false; }
+
+            let captchaResult = null;
+            if (captchaGate) {
+                log('步骤 4: 检测到验证码门禁，走 OCR 识别流程...');
+                captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api);
+                log(`   验证码流程结束: add=${captchaResult && captchaResult.add ? JSON.stringify(captchaResult.add) : '无响应'}`);
+            } else {
+                log('步骤 4: 无验证码门禁，直接点击「免费领取」...');
+                await claimBtn.click({ force: true });
+                // --- 5. 等结果 ---
+                // 站点 /api/add 响应实测可达 10-20 秒（与 PreviewPrice 同量级的延迟），
+                // 之前只等 30 秒且不区分「超时」与「真失败」，会把慢响应误报成「领取失败 null」。
+                log('步骤 5: 等待服务器响应...');
+                let addGot = false;
+                for (let i = 0; i < 60; i++) {   // 最多等 60 秒
+                    await sleep(1000);
+                    if (api.add) { addGot = true; break; }
+                }
+                if (!addGot) {
+                    log(`   ⚠️ 等待 ${60} 秒仍未收到 /api/add 响应（站点响应超时）`);
+                }
             }
 
             let pageText = '';
