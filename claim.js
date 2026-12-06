@@ -244,12 +244,21 @@ function recognizeCaptcha(imagePath) {
 
 /**
  * 是否出现验证码门禁（订单确认页有 .captcha-input 且可截图）
+ * 注意：门禁 DOM 是填 QQ 后 Vue 异步渲染的，即时 isVisible() 经常漏检
+ * （12-05/12-06 连续失败根因）：填完 QQ → 等 PreviewPrice 期间门禁还没渲染完，
+ * 瞬时检查返回 false → 走「直接点」→ 前端拦截不发 /api/add → 干等 60 秒假超时。
+ * 这里改为轮询等待最多 timeoutMs（默认 10 秒），门禁一旦渲染出来就走 OCR 流程。
  */
-async function hasCaptchaGate(page) {
+async function hasCaptchaGate(page, timeoutMs = 10000) {
     try {
         const input = page.locator('.captcha-input').first();
-        const visible = await input.isVisible().catch(() => false);
-        return visible;
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const visible = await input.isVisible().catch(() => false);
+            if (visible) return true;
+            await sleep(500);
+        }
+        return false;
     } catch (_) {
         return false;
     }
@@ -308,12 +317,25 @@ async function fetchCaptchaImage(context, tag) {
  * 所以同一张验证码图的多个候选可以依次尝试。
  */
 async function fillCaptchaAndClaim(page, code, qq, claimBtn, api) {
+    // 2026-12-06 实测：验证码弹窗（「安全验证」）内真正提交的按钮叫「验证并下单」，
+    // 初始 is-disabled（填码后才解禁）。被弹窗覆盖的「免费领取」点了不触发提交 → /api/add 一直不发。
     const input = page.locator('.captcha-input').first();
     await input.fill(code);
-    await sleep(300);
+    await sleep(500);
     api.add = null;   // 清空上一次，等本次响应
     api.addStatus = null;
-    await claimBtn.click({ force: true });
+    const confirmBtn = page.getByRole('button', { name: '验证并下单' }).first();
+    // 等按钮从 disabled 解禁（填码后前端即时校验），最多等 5 秒
+    try {
+        await page.waitForFunction(() => {
+            const btn = [...document.querySelectorAll('button')]
+                .find(b => (b.innerText || '').includes('验证并下单'));
+            return btn && !btn.disabled && !(btn.className || '').includes('is-disabled');
+        }, { timeout: 5000 });
+    } catch (_) {
+        log('   ⚠️「验证并下单」按钮 5 秒内未解禁，仍尝试点击');
+    }
+    await confirmBtn.click({ force: true });
     // 等 /api/add 响应（最多 60s，与主流程一致）
     let got = false;
     for (let i = 0; i < 60; i++) {
@@ -538,18 +560,23 @@ async function main() {
                 log('   ⚠️ 预览响应超时（站点响应偏慢），继续尝试领取');
             }
 
-            // --- 4. 检测验证码门禁 → 分流 ---
-            // 订单确认页有「安全验证：输入 4 位数字」门禁（2026-11 实测）。
-            //   - 无门禁：直接点领取（原流程）
-            //   - 有门禁：截图 → OCR 识别 → 填码 → 点领取 → 失败刷新重试
-            // 注意：不填验证码 → 前端拦截不发 /api/add；填错 → 返回「名额不足」（与额度限制同句）。
+            // --- 4. 点「免费领取」→ 检测验证码门禁 → 分流 ---
+            // ⚠️ 时序要点（2026-12-06 实测）：验证码门禁**不在点击前出现**，而是
+            //   点击「免费领取」之后才渲染（实测 T+1s 内出现 .captcha-input + img.captcha-image）。
+            //   旧逻辑在点击前检测 → 恒为 false → 直接点一次就干等 /api/add，
+            //   但前端此时在等填验证码 → 压根不发 /api/add → 60 秒假超时（12-05/12-06 CI 三连失败根因）。
+            //   现在改成：先点一次触发门禁，再等门禁出现 → 有则 OCR 填码再点 → 无则直接等 add。
             const claimBtn = page.locator('button', { hasText: '免费领取' }).first();
             await claimBtn.waitFor({ state: 'visible', timeout: 15000 });
             await sleep(400);
 
+            log('步骤 4: 点击「免费领取」触发安全验证...');
+            await claimBtn.click({ force: true });
+
+            // 点击后等门禁出现（实测 T+1s，最多等 15 秒）
             let captchaGate = false;
             try {
-                captchaGate = await hasCaptchaGate(page);
+                captchaGate = await hasCaptchaGate(page, 15000);
             } catch (_) { captchaGate = false; }
 
             let captchaResult = null;
@@ -558,8 +585,7 @@ async function main() {
                 captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api);
                 log(`   验证码流程结束: add=${captchaResult && captchaResult.add ? JSON.stringify(captchaResult.add) : '无响应'}`);
             } else {
-                log('步骤 4: 无验证码门禁，直接点击「免费领取」...');
-                await claimBtn.click({ force: true });
+                log('步骤 4: 未出现验证码门禁，直接等待下单响应...');
                 // --- 5. 等结果 ---
                 // 站点 /api/add 响应实测可达 10-20 秒（与 PreviewPrice 同量级的延迟），
                 // 之前只等 30 秒且不区分「超时」与「真失败」，会把慢响应误报成「领取失败 null」。
