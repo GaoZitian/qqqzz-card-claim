@@ -320,7 +320,13 @@ async function fillCaptchaAndClaim(page, code, qq, claimBtn, api) {
     // 2026-12-06 实测：验证码弹窗（「安全验证」）内真正提交的按钮叫「验证并下单」，
     // 初始 is-disabled（填码后才解禁）。被弹窗覆盖的「免费领取」点了不触发提交 → /api/add 一直不发。
     const input = page.locator('.captcha-input').first();
-    await input.fill(code);
+    try {
+        await input.fill(code, { timeout: 8000 });
+    } catch (e) {
+        // 弹窗可能已被前端关闭（如上一候选失败触发关窗），此时不能再填码
+        log(`   ⚠️ 验证码输入框不可用（弹窗可能已关闭）：${e.message.split('\n')[0]}`);
+        return { got: false, add: api.add, addMsg: api.add && api.add.msg ? String(api.add.msg) : '', isQuota: !!(api.add && String(api.add.msg).includes('名额不足')) };
+    }
     await sleep(500);
     api.add = null;   // 清空上一次，等本次响应
     api.addStatus = null;
@@ -388,6 +394,12 @@ async function solveCaptchaAndClaim(page, context, qq, claimBtn, api) {
             if (r.add && (r.add.code === 200 || r.add.succ === 1)) {
                 log(`   ✅ 验证码 ${cand.code} 命中，订单创建成功`);
                 return { ...r, status: 'success', captchaCode: cand.code };
+            }
+            // 服务端明确返回「名额不足」= 站点会话/IP 短窗额度已用尽，与填哪个码无关，
+            // 继续试后续候选只会浪费请求并可能因弹窗关闭触发 fill 超时 → 立即停止重试。
+            if (r.isQuota) {
+                log(`   ⚠️ 检测到「名额不足」（额度限制），停止重试`);
+                return { ...r, status: 'quota' };
             }
             log(`   ${r.got ? `✗ ${r.addMsg || '失败'}` : '未收到响应'}，尝试下一候选`);
             // 如果没收到响应（前端仍拦截），说明该码未通过前端校验，无需等待太久
