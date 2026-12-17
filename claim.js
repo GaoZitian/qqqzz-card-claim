@@ -676,13 +676,41 @@ async function main() {
                     captchaMode = await detectCaptchaMode(page, 15000);
                     // ⚠️ 关键：验证码延迟出现时，弹窗/抽屉可能还没渲染完（.captcha-input 在 DOM 里
                     //    但不可见），直接 fill 会超时。先等输入框真正可见，再走 OCR 填码。
+                    //    再兜底：若 15 秒后输入框仍不可用（站点风控导致弹窗渲染后很快关闭），
+                    //    重新点击「免费领取」触发一次稳定弹窗，再等输入框可见。
+                    let inputReady = false;
                     try {
                         await page.locator('.captcha-input').first().waitFor({ state: 'visible', timeout: 15000 });
+                        inputReady = true;
                     } catch (_) {
-                        log('   ⚠️ 验证码输入框 15 秒内仍不可见，仍尝试 OCR');
+                        log('   ⚠️ 验证码输入框 15 秒内仍不可见，重新点击「免费领取」触发稳定弹窗...');
+                        try {
+                            const reTrigger = claimSubmitBtn(page);
+                            await reTrigger.click({ force: true });
+                            await sleep(3000);
+                            await page.locator('.captcha-input').first().waitFor({ state: 'visible', timeout: 15000 });
+                            inputReady = true;
+                        } catch (e) {
+                            inputReady = false;
+                            log('   ⚠️ 重新触发后验证码输入框仍不可见（站点风控导致弹窗不稳定），中止验证码流程');
+                        }
                     }
-                    captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api, captchaMode);
-                    log(`   验证码流程结束: add=${captchaResult && captchaResult.add ? JSON.stringify(captchaResult.add) : '无响应'}`);
+                    if (!inputReady) {
+                        // 不 throw：走主流程既有 captcha 判定，让汇总/结果文件正常写出。
+                        // 否则 throw 会跳过 writeResultFile 和汇总，aggregate 只会看到「序号 X 未返回结果」，
+                        // 真正的原因（弹窗不稳定）会丢失。
+                        // 通过设置 stopReason/stopCode 让汇总段据此写出结果并退出（code=3），
+                        // 并 push 一条结果进 results 供 writeResultFile 写出。
+                        const unstableMsg = '验证码弹窗不稳定：输入框不可用，站点风控导致无法自动识别验证码，需手动领取';
+                        results.push({ qq, qqMask, code: 3, status: 'captcha', msg: unstableMsg });
+                        stopReason = unstableMsg;
+                        stopCode = 3;
+                        log(`步骤 5: ${unstableMsg}`);
+                    }
+                    if (!stopReason) {
+                        captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api, captchaMode);
+                        log(`   验证码流程结束: add=${captchaResult && captchaResult.add ? JSON.stringify(captchaResult.add) : '无响应'}`);
+                    }
                 } else {
                     log(`步骤 4: 持续等待 ${Math.round(waitTimeout / 1000)} 秒仍未出现验证码`);
                     if (consoleErrors.length) {
@@ -702,6 +730,12 @@ async function main() {
                 }
             }
 
+            // 若已设置中止原因（如验证码弹窗不稳定）：已 push 结果并设置 stopReason/stopCode，
+            // 直接关闭 page 走汇总段（汇总段会按 stopReason 写出结果文件、退出码 code=3），
+            // 跳过后续判定（避免重复 push 结果）。
+            if (stopReason) {
+                await page.close().catch(() => {});
+            } else {
             let pageText = '';
             try { pageText = await page.innerText('body'); } catch (_) {}
 
@@ -780,6 +814,7 @@ async function main() {
             results.push({ qq, qqMask, code: qqCode, status: qqStatus, msg: resultMsg });
             // 关闭 page，释放资源
             await page.close().catch(() => {});
+            }
         }
 
         // 汇总
