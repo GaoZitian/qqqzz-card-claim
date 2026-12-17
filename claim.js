@@ -575,7 +575,9 @@ async function main() {
 
             // --- 2. 下单确认页（站点前端偶发渲染异常：Vue 组件挂载抛错，导致控件不渲染，
             //    表现为一直卡在骨架屏、QQ 输入框长时间不存在。这种是站点侧偶发，
-            //    直接 reload 重试即可恢复，最多重试 3 次；仍失败再原样报错。）---
+            //    重新进入页面重试即可恢复，最多重试 3 次；仍失败再原样报错。
+            //    ⚠️ 用 page.goto 整页重进，不用 page.reload：本站是 hash 路由 SPA，
+            //    reload() 实测会卡到 domcontentloaded 超时；goto 才能拿到全新 Vue 实例。）---
             log('步骤 2: 进入下单确认页 #/order-confirm/' + GOODS_ID + '...');
             let orderReady = false;
             for (let retry = 1; retry <= 3; retry++) {
@@ -590,7 +592,7 @@ async function main() {
                     log('   ⚠️ 下单页 3 次重试仍无 QQ 输入框（站点前端渲染异常），中止');
                     throw new Error('下单页渲染失败: QQ 输入框未出现（站点前端异常）');
                 }
-                log(`   第 ${retry} 次重试：下单页渲染失败（input 总数=${inputs}），reload 再试...`);
+                log(`   第 ${retry} 次重试：下单页渲染失败（input 总数=${inputs}），重新进入页面再试...`);
                 await sleep(1000);
             }
 
