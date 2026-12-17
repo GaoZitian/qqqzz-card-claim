@@ -7,15 +7,18 @@
  *
  * 实测流程 (Playwright 真浏览器, 与真人点击路径完全一致):
  *   1. GET  https://qqqzz.cc/           -> 访问验证 meta-refresh 自动跟随, 无需干预
- *   2. 进   #/order-confirm/83          -> 商品页显示 "限时 免费"
- *   3. 填   input[placeholder=请输入QQ号码]
+ *   2. 进   #/goods/83 -> 点「立即购买」打开订单抽屉（桌面视口优先，低风控，与手动一致）
+ *       兜底进   #/order-confirm/83（移动视口，弹窗门禁形态）
+ *   3. 填   input[placeholder=请输入QQ号码]（抽屉内或下单确认页内）
  *   4. 点   按钮 "免费领取"
  *      -> POST /api/PreviewPrice   {"is_free":true,"final_price":0}
  *      -> POST /api/add             {"code":200,"msg":"订单创建成功"}
  *
- * 验证码两种形态:
- *   A. 弹窗门禁: 点「免费领取」之后弹出 el-dialog「安全验证」, 填码后点「验证并下单」
- *   B. 抽屉内嵌: 验证码直接渲染在订单确认容器内(.order-confirm-container), 填码后直接点「免费领取」
+ * 验证码两种形态 —— 视口决定（实测，见下方 VIEWPORT 常量说明）:
+ *   桌面视口 1280x800 → B 形态：验证码直接渲染在抽屉里（.order-confirm-panel 内），
+ *     填完点「免费领取」提交（按钮本身就不禁用）。
+ *   移动视口 390x844 → A 形态：抽屉只有 QQ / 支付方式，点「免费领取」后弹出 el-dialog
+ *     「安全验证」，填码后点「验证并下单」（未填码时 is-disabled）。
  *   两种形态共用同一套 OCR / 取图接口 / token 轮换逻辑, 只是提交按钮不同。
  *
  * 用法（QQ_NUMBER 一律从环境变量读取，不走 CONFIG；**一次只跑 1 个 QQ 号**）:
@@ -34,7 +37,9 @@
  *   并传 QQ_IDX=<序号> 用于结果文件命名（result-<序号>.json）和日志标识。
  *
  * 退出码: 0 领取成功/今日已领过/未配置 QQ_NUMBER(跳过)  1 领取失败/额度限制或配置错
- *          2 需登录  3 需验证码  10 异常
+ *          2 需登录
+ *          3 验证码相关两种：服务端返回「需验证」；或验证码弹窗不稳定（重触发后输入框仍不可用）→ 中止需手动领取
+ *          10 异常
  *
  * 推送: PUSH_MODE=none 时不推送，只写结果文件（RESULT_DIR/result-<QQ_IDX>.json），
  *       交由 GitHub Actions 的 aggregate 汇总 job 合并成一条消息推送（见 aggregate.js）。
@@ -55,6 +60,23 @@ const UA =
 
 const SITE = 'https://qqqzz.cc';
 const GOODS_ID = 83;
+
+// ============================================================
+// 视口 = 站点渲染形态的开关（2026-12-18 实测，这是两条路径的根因）
+//
+//   桌面视口（1280×800）：
+//     商品页「立即购买」→ 订单抽屉里同时渲染 QQ / 支付方式 / 验证码输入框，
+//     填完直接点「免费领取」就提交 —— 即「抽屉内嵌」形态。
+//
+//   移动视口（390×844）：
+//     抽屉只渲染 QQ / 支付方式，没有验证码输入框；
+//     点「免费领取」之后才弹出「安全验证」对话框，填码后点「验证并下单」
+//     （未填码时该按钮 is-disabled）—— 即「弹窗门禁」形态。
+//
+// 所以脚本优先用桌面视口拿低风控的抽屉路径，抽屉失败才切回移动视口走弹窗兜底。
+// ============================================================
+const VIEWPORT_DESKTOP = { width: 1280, height: 800 };
+const VIEWPORT_MOBILE = { width: 390, height: 844 };
 
 const DRY_RUN = process.argv.includes('--dry-run');
 
@@ -373,7 +395,16 @@ async function fillCaptchaAndClaim(page, code, qq, claimBtn, api, mode = 'dialog
         await confirmBtn.click({ force: true });
     } else {
         // 抽屉内嵌：用订单确认容器/抽屉里的「免费领取」提交（按钮本身就不禁用，填码与否都可点）
-        await claimSubmitBtn(page).click({ force: true });
+        // ⚠️ 站点右下角有「在线客服」悬浮按钮，会盖住「免费领取」按钮的右半边，
+        //   force:true 直接点会误点客服按钮（只建聊天会话，不发 /api/add）；
+        //   必须点按钮左侧部分避开客服按钮。
+        const btn = claimSubmitBtn(page);
+        const bb = await btn.boundingBox().catch(() => null);
+        if (bb && bb.width > 120) {
+            await page.mouse.click(bb.x + bb.width * 0.2, bb.y + bb.height / 2);
+        } else {
+            await btn.click({ force: true });
+        }
     }
 
     // 等 /api/add 响应（最多 60s，与主流程一致）
@@ -492,7 +523,7 @@ async function main() {
     try {
         const context = await browser.newContext({
             userAgent: UA,
-            viewport: { width: 390, height: 844 },
+            viewport: { ...VIEWPORT_MOBILE },
             isMobile: true,
             hasTouch: true,
         });
@@ -580,27 +611,64 @@ async function main() {
             log('处理 QQ:', qqMask);
             log('════════════════════════════════════');
 
-            // --- 2. 下单确认页（站点前端偶发渲染异常：Vue 组件挂载抛错，导致控件不渲染，
-            //    表现为一直卡在骨架屏、QQ 输入框长时间不存在。这种是站点侧偶发，
-            //    重新进入页面重试即可恢复，最多重试 3 次；仍失败再原样报错。
+            // --- 2. 进入下单确认页（优先走低风控路径：商品页点「立即购买」打开订单抽屉，
+            //    抽屉内嵌验证码，与手动操作路径一致；兜底再进入下单确认页 #/order-confirm/...
+            //    弹窗门禁形态。站点偶发渲染异常：Vue 组件挂载抛错导致控件不渲染，
+            //    表现为 QQ 输入框长时间不存在，重新进入页面重试即可恢复。
             //    ⚠️ 用 page.goto 整页重进，不用 page.reload：本站是 hash 路由 SPA，
-            //    reload() 实测会卡到 domcontentloaded 超时；goto 才能拿到全新 Vue 实例。）---
-            log('步骤 2: 进入下单确认页 #/order-confirm/' + GOODS_ID + '...');
+            //    reload() 实测会卡到 domcontentloaded 超时；goto 才能拿到全新 Vue 实例。---
+            log('步骤 2: 进入下单确认页（优先商品页立即购买抽屉，兜底下单确认页）...');
             let orderReady = false;
-            for (let retry = 1; retry <= 3; retry++) {
-                await page.goto(`${SITE}/#/order-confirm/${GOODS_ID}`,
-                    { waitUntil: 'domcontentloaded', timeout: 45000 });
-                await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
-                await sleep(2500);
-                const inputs = await page.locator('input').count();
-                const hasQq = await page.locator('input[placeholder="请输入QQ号码"]').count();
-                if (hasQq > 0) { orderReady = true; break; }
-                if (retry === 3) {
-                    log('   ⚠️ 下单页 3 次重试仍无 QQ 输入框（站点前端渲染异常），中止');
-                    throw new Error('下单页渲染失败: QQ 输入框未出现（站点前端异常）');
+
+            // 优先：商品页点「立即购买」→ 打开订单抽屉（抽屉内嵌验证码，低风控，与手动一致）
+            //    ⚠️ 必须用桌面视口：视口决定站点渲染哪种形态（见 VIEWPORT_DESKTOP 注释）。
+            //    桌面 1280×800：抽屉里直接有 QQ / 支付方式 / 验证码输入框，填完点「免费领取」即提交。
+            //    移动 390×844：抽屉里只有 QQ / 支付方式，验证码要等点「免费领取」后弹「安全验证」对话框。
+            //    所以这里临时切桌面视口拿抽屉内嵌形态，抽屉没开成才切回移动视口走弹窗兜底。
+            {
+                try {
+                    await page.setViewportSize({ ...VIEWPORT_DESKTOP });
+                    await page.goto(`${SITE}/#/goods/${GOODS_ID}`,
+                        { waitUntil: 'domcontentloaded', timeout: 45000 });
+                    await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
+                    await sleep(2500);
+                    const buyBtn = page.locator('.pd-dock-buy, .pd-buy').first();
+                    await buyBtn.waitFor({ state: 'visible', timeout: 15000 });
+                    await buyBtn.click({ force: true });
+                    await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
+                    await sleep(2500);
+                    const drawerQq = await page.locator('.el-drawer input[placeholder="请输入QQ号码"]').count();
+                    if (drawerQq > 0) {
+                        orderReady = true;
+                        log('   商品页立即购买抽屉：下单确认页就绪（抽屉内嵌形态）');
+                    } else {
+                        log('   商品页立即购买未打开订单抽屉，回退到下单确认页');
+                    }
+                } catch (_) {
+                    log('   商品页立即购买未打开抽屉（或按钮缺失），回退到下单确认页');
                 }
-                log(`   第 ${retry} 次重试：下单页渲染失败（input 总数=${inputs}），重新进入页面再试...`);
-                await sleep(1000);
+                if (!orderReady) {
+                    await page.setViewportSize({ ...VIEWPORT_MOBILE }).catch(() => {});
+                }
+            }
+
+            // 兜底：下单确认页（弹窗门禁形态），遇渲染异常重试最多 3 次
+            if (!orderReady) {
+                log('步骤 2: 进入下单确认页 #/order-confirm/' + GOODS_ID + '...');
+                for (let retry = 1; retry <= 3; retry++) {
+                    await page.goto(`${SITE}/#/order-confirm/${GOODS_ID}`,
+                        { waitUntil: 'domcontentloaded', timeout: 45000 });
+                    await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
+                    await sleep(2500);
+                    const hasQq = await page.locator('input[placeholder="请输入QQ号码"]').count();
+                    if (hasQq > 0) { orderReady = true; break; }
+                    if (retry === 3) {
+                        log('   ⚠️ 下单页 3 次重试仍无 QQ 输入框（站点前端渲染异常），中止');
+                        throw new Error('下单页渲染失败: QQ 输入框未出现（站点前端异常）');
+                    }
+                    log(`   第 ${retry} 次重试：下单页渲染失败（input 总数=${await page.locator('input').count()}），重新进入页面再试...`);
+                    await sleep(1000);
+                }
             }
 
             // --- 3. 填 QQ ---
