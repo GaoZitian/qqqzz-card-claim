@@ -14,20 +14,35 @@
 2. 进入下单确认页 `#/order-confirm/83`
 3. 填写 QQ 号
     - `POST /api/PreviewPrice` → `is_free: true`（确认免费）
-4. 若页面出现「安全验证：输入 4 位数字」，脚本自动识别验证码图片并填入（见下方「验证码处理」）
-5. 点击「免费领取」
+4. 检测验证码：先看页面上是否已有验证码，没有才点「免费领取」触发（两种形态，见下方「验证码处理」）
+5. 提交下单
+    - 弹窗形态：填码后点「验证并下单」
+    - 抽屉形态：填码后直接点「免费领取」
+    - 无验证码：直接点「免费领取」
     - `POST /api/add` → `订单创建成功`
 
 脚本内置保护：商品变为收费时中止；站点返回「需登录」时立即中止；额度不足时识别为「额度限制」（不误报成失败）。
 
 ### 验证码处理
 
-下单确认页有时会出现 4 位数字图片验证码门禁（`input.captcha-input`）。脚本的处理方式：
+下单确认页有时会出现 4 位数字图片验证码（`input.captcha-input`），**两种形态**：
+
+| 形态 | 出现方式 | 提交按钮 |
+| --- | --- | --- |
+| **弹窗门禁** | 点「免费领取」之后弹出「安全验证」对话框（`el-dialog`） | 「验证并下单」（填码后才解禁） |
+| **抽屉内嵌** | 验证码直接渲染在订单确认容器内，无需点击触发 | 「免费领取」（本身不禁用，填码与否都可点） |
+
+脚本自动检测并分流（先探测页面上是否已有验证码，没有才点「免费领取」触发弹窗形态），两种形态共用同一套 OCR / 取图 / token 轮换逻辑，只是提交按钮不同。
+
+OCR 处理方式：
 
 1. 通过 `/api/getLoginImage` 取新验证码图
 2. 调用 `ocr/recognize.py`（本地 ONNX 模型 `ocr/captcha-ctc.onnx`，无需联网调用第三方 OCR 服务）识别，取概率最高的前 3 个候选
-3. 逐个候选填入并点「免费领取」，命中即成功
+3. 逐个候选填入并提交，命中即成功
 4. 全部候选失败则再取一张新码重试（最多 3 轮）
+
+> 本地若 `python3` 缺 `numpy`/`onnxruntime`（系统 python3 常见），可用 `PYTHON_BIN` 指向有依赖的解释器：`export PYTHON_BIN=/usr/local/bin/python3`。CI 环境已自动装好，无需设置。
+> 设 `KEEP_CAPTCHA=1` 会把验证码图存到 `ocr/debug-captcha-*.png`，便于人工核对 OCR 结果。
 
 > 验证码图**不通过点击页面图片刷新**（实测点击后新图无法加载，截图会得到空白图），一律走 `/api/getLoginImage` 接口重新取图，取图后站点会自动更新绑定 token。
 
@@ -148,6 +163,13 @@ pip install onnxruntime pillow numpy
 ```
 
 > 本机 `python3` 需能运行上述命令（安装 onnxruntime / pillow / numpy）。CI 上由 workflow 自动安装，无需手动配置。
+> 若你的默认 `python3` 缺这些依赖（比如系统自带 python 没装 numpy），脚本支持用 `PYTHON_BIN` 指定解释器：
+>
+> ```bash
+> export PYTHON_BIN=/usr/local/bin/python3   # 指向已装好 onnxruntime/numpy/pillow 的解释器
+> ```
+>
+> 不设 `PYTHON_BIN` 时默认用 `python3`。
 
 **QQ 号必填**，从环境变量读，**一次只填 1 个号**：
 

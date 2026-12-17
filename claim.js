@@ -13,6 +13,11 @@
  *      -> POST /api/PreviewPrice   {"is_free":true,"final_price":0}
  *      -> POST /api/add             {"code":200,"msg":"订单创建成功"}
  *
+ * 验证码两种形态:
+ *   A. 弹窗门禁: 点「免费领取」之后弹出 el-dialog「安全验证」, 填码后点「验证并下单」
+ *   B. 抽屉内嵌: 验证码直接渲染在订单确认容器内(.order-confirm-container), 填码后直接点「免费领取」
+ *   两种形态共用同一套 OCR / 取图接口 / token 轮换逻辑, 只是提交按钮不同。
+ *
  * 用法（QQ_NUMBER 一律从环境变量读取，不走 CONFIG；**一次只跑 1 个 QQ 号**）:
  *   QQ_NUMBER=123456789 node claim.js              真实领取（单号）
  *   QQ_NUMBER=123456789 node claim.js --dry-run     演练到提交前, 不产生订单
@@ -243,25 +248,46 @@ function recognizeCaptcha(imagePath) {
 }
 
 /**
- * 是否出现验证码门禁（订单确认页有 .captcha-input 且可截图）
- * 注意：门禁 DOM 是填 QQ 后 Vue 异步渲染的，即时 isVisible() 经常漏检
- * （12-05/12-06 连续失败根因）：填完 QQ → 等 PreviewPrice 期间门禁还没渲染完，
- * 瞬时检查返回 false → 走「直接点」→ 前端拦截不发 /api/add → 干等 60 秒假超时。
- * 这里改为轮询等待最多 timeoutMs（默认 10 秒），门禁一旦渲染出来就走 OCR 流程。
+ * 检测验证码形态:
+ *   'dialog'  弹窗门禁: .captcha-input 在 .el-dialog 内, 提交按钮「验证并下单」
+ *   'drawer'  抽屉内嵌: .captcha-input 在订单确认容器内, 提交按钮「免费领取」直接可点
+ *   'none'    无验证码: 页面未出现 .captcha-input
+ *
+ * 容器判据要覆盖两种内嵌宿主（实测）:
+ *   - #/order-confirm/83 路由: .order-confirm-container
+ *   - #/goods/83 + 立即购买抽屉: .el-drawer > .order-confirm-panel
+ * 轮询等待最多 timeoutMs, 返回形态字符串。
  */
-async function hasCaptchaGate(page, timeoutMs = 10000) {
+async function detectCaptchaMode(page, timeoutMs = 15000) {
     try {
-        const input = page.locator('.captcha-input').first();
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
-            const visible = await input.isVisible().catch(() => false);
-            if (visible) return true;
+            const mode = await page.evaluate(() => {
+                const cap = document.querySelector('.captcha-input');
+                if (!cap) return 'none';
+                if (cap.closest('.el-dialog')) return 'dialog';
+                if (cap.closest('.el-drawer')
+                    || cap.closest('.order-confirm-container')
+                    || cap.closest('.order-confirm-panel')) return 'drawer';
+                return 'none';
+            });
+            if (mode !== 'none') return mode;
             await sleep(500);
         }
-        return false;
+        return 'none';
     } catch (_) {
-        return false;
+        return 'none';
     }
+}
+
+/**
+ * 取「免费领取」提交按钮：只在订单确认容器/抽屉内定位，排除页面其它按钮
+ * （手机扫码购买 / 立即购买 / 分享商品 等）。弹窗形态下这里点了也不触发提交
+ * （被 el-dialog 盖住），由调用方自行处理验证码形态分流。
+ */
+function claimSubmitBtn(page) {
+    return page.locator('.order-confirm-container button, .el-drawer button')
+        .filter({ hasText: '免费领取' }).first();
 }
 
 /**
@@ -316,32 +342,40 @@ async function fetchCaptchaImage(context, tag) {
  * 注意：只有 getLoginImage 会轮换 xqy_captcha_sid token；提交 /api/add 不轮换，
  * 所以同一张验证码图的多个候选可以依次尝试。
  */
-async function fillCaptchaAndClaim(page, code, qq, claimBtn, api) {
+async function fillCaptchaAndClaim(page, code, qq, claimBtn, api, mode = 'dialog') {
     // 2026-12-06 实测：验证码弹窗（「安全验证」）内真正提交的按钮叫「验证并下单」，
     // 初始 is-disabled（填码后才解禁）。被弹窗覆盖的「免费领取」点了不触发提交 → /api/add 一直不发。
+    // 2026-12-17 实测：抽屉内嵌形态下，验证码填了没填按钮都不禁用，直接点「免费领取」即可触发提交。
     const input = page.locator('.captcha-input').first();
     try {
         await input.fill(code, { timeout: 8000 });
     } catch (e) {
-        // 弹窗可能已被前端关闭（如上一候选失败触发关窗），此时不能再填码
-        log(`   ⚠️ 验证码输入框不可用（弹窗可能已关闭）：${e.message.split('\n')[0]}`);
+        // 弹窗/抽屉可能已被前端关闭（如上一候选失败触发关窗），此时不能再填码
+        log(`   ⚠️ 验证码输入框不可用（弹窗/抽屉可能已关闭）：${e.message.split('\n')[0]}`);
         return { got: false, add: api.add, addMsg: api.add && api.add.msg ? String(api.add.msg) : '', isQuota: !!(api.add && String(api.add.msg).includes('名额不足')) };
     }
     await sleep(500);
     api.add = null;   // 清空上一次，等本次响应
     api.addStatus = null;
-    const confirmBtn = page.getByRole('button', { name: '验证并下单' }).first();
-    // 等按钮从 disabled 解禁（填码后前端即时校验），最多等 5 秒
-    try {
-        await page.waitForFunction(() => {
-            const btn = [...document.querySelectorAll('button')]
-                .find(b => (b.innerText || '').includes('验证并下单'));
-            return btn && !btn.disabled && !(btn.className || '').includes('is-disabled');
-        }, { timeout: 5000 });
-    } catch (_) {
-        log('   ⚠️「验证并下单」按钮 5 秒内未解禁，仍尝试点击');
+
+    if (mode === 'dialog') {
+        // 弹窗门禁：确保「验证并下单」按钮可用后再点
+        const confirmBtn = page.getByRole('button', { name: '验证并下单' }).first();
+        try {
+            await page.waitForFunction(() => {
+                const btn = [...document.querySelectorAll('button')]
+                    .find(b => (b.innerText || '').includes('验证并下单'));
+                return btn && !btn.disabled && !(btn.className || '').includes('is-disabled');
+            }, { timeout: 5000 });
+        } catch (_) {
+            log('   ⚠️「验证并下单」按钮 5 秒内未解禁，仍尝试点击');
+        }
+        await confirmBtn.click({ force: true });
+    } else {
+        // 抽屉内嵌：用订单确认容器/抽屉里的「免费领取」提交（按钮本身就不禁用，填码与否都可点）
+        await claimSubmitBtn(page).click({ force: true });
     }
-    await confirmBtn.click({ force: true });
+
     // 等 /api/add 响应（最多 60s，与主流程一致）
     let got = false;
     for (let i = 0; i < 60; i++) {
@@ -366,7 +400,7 @@ async function fillCaptchaAndClaim(page, code, qq, claimBtn, api) {
  */
 const OCR_MAX_ROUNDS = 3;   // 最多取新码重试轮数（每轮 1 张新码，最多试 3 个候选）
 
-async function solveCaptchaAndClaim(page, context, qq, claimBtn, api) {
+async function solveCaptchaAndClaim(page, context, qq, claimBtn, api, mode = 'dialog') {
     let last = { got: false, add: null, addMsg: '', isQuota: false };
     const tried = new Set();   // 已试过的码，避免重复
 
@@ -389,7 +423,7 @@ async function solveCaptchaAndClaim(page, context, qq, claimBtn, api) {
             if (tried.has(cand.code)) continue;
             tried.add(cand.code);
             log(`   尝试验证码 ${cand.code} ...`);
-            const r = await fillCaptchaAndClaim(page, cand.code, qq, claimBtn, api);
+            const r = await fillCaptchaAndClaim(page, cand.code, qq, claimBtn, api, mode);
             last = r;
             if (r.add && (r.add.code === 200 || r.add.succ === 1)) {
                 log(`   ✅ 验证码 ${cand.code} 命中，订单创建成功`);
@@ -572,32 +606,36 @@ async function main() {
                 log('   ⚠️ 预览响应超时（站点响应偏慢），继续尝试领取');
             }
 
-            // --- 4. 点「免费领取」→ 检测验证码门禁 → 分流 ---
-            // ⚠️ 时序要点（2026-12-06 实测）：验证码门禁**不在点击前出现**，而是
-            //   点击「免费领取」之后才渲染（实测 T+1s 内出现 .captcha-input + img.captcha-image）。
-            //   旧逻辑在点击前检测 → 恒为 false → 直接点一次就干等 /api/add，
-            //   但前端此时在等填验证码 → 压根不发 /api/add → 60 秒假超时（12-05/12-06 CI 三连失败根因）。
-            //   现在改成：先点一次触发门禁，再等门禁出现 → 有则 OCR 填码再点 → 无则直接等 add。
-            const claimBtn = page.locator('button', { hasText: '免费领取' }).first();
+            // --- 4. 验证码形态检测 → 分流 ---
+            // 两种形态互斥：
+            //   A. 弹窗门禁：点「免费领取」之后才渲染 el-dialog「安全验证」，提交按钮「验证并下单」
+            //   B. 抽屉内嵌：验证码直接在订单确认容器里，无需先点；提交按钮就是「免费领取」（不禁用）
+            // 关键顺序：先查验证码是否已存在（B），没有才去点按钮触发（A）。
+            //   旧逻辑一律先点 → B 形态下点了会被前端拦截弹「请输入验证码」，白费一次；
+            //   A 形态下不点则门禁永远不出现 → 干等 60 秒假超时。
+            const claimBtn = claimSubmitBtn(page);
             await claimBtn.waitFor({ state: 'visible', timeout: 15000 });
             await sleep(400);
 
-            log('步骤 4: 点击「免费领取」触发安全验证...');
-            await claimBtn.click({ force: true });
+            // 先探测是否已有内嵌验证码（抽屉形态）
+            let captchaMode = await detectCaptchaMode(page, 3000);
 
-            // 点击后等门禁出现（实测 T+1s，最多等 15 秒）
-            let captchaGate = false;
-            try {
-                captchaGate = await hasCaptchaGate(page, 15000);
-            } catch (_) { captchaGate = false; }
+            if (captchaMode === 'none') {
+                // 没有现成验证码 → 点一次触发弹窗门禁
+                log('步骤 4: 点击「免费领取」触发安全验证...');
+                await claimBtn.click({ force: true });
+                captchaMode = await detectCaptchaMode(page, 15000);
+            } else {
+                log(`步骤 4: 页面已有验证码（形态: ${captchaMode}），无需点击触发`);
+            }
 
             let captchaResult = null;
-            if (captchaGate) {
-                log('步骤 4: 检测到验证码门禁，走 OCR 识别流程...');
-                captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api);
+            if (captchaMode !== 'none') {
+                log(`步骤 4: 检测到验证码（${captchaMode === 'dialog' ? '弹窗门禁' : '抽屉内嵌'}），走 OCR 识别流程...`);
+                captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api, captchaMode);
                 log(`   验证码流程结束: add=${captchaResult && captchaResult.add ? JSON.stringify(captchaResult.add) : '无响应'}`);
             } else {
-                log('步骤 4: 未出现验证码门禁，直接等待下单响应...');
+                log('步骤 4: 未出现验证码，直接等待下单响应...');
                 // --- 5. 等结果 ---
                 // 站点 /api/add 响应实测可达 10-20 秒（与 PreviewPrice 同量级的延迟），
                 // 之前只等 30 秒且不区分「超时」与「真失败」，会把慢响应误报成「领取失败 null」。
