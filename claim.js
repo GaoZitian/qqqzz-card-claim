@@ -573,12 +573,26 @@ async function main() {
             log('处理 QQ:', qqMask);
             log('════════════════════════════════════');
 
-            // --- 2. 下单确认页 ---
+            // --- 2. 下单确认页（站点前端偶发渲染异常：Vue 组件挂载抛错，导致控件不渲染，
+            //    表现为一直卡在骨架屏、QQ 输入框长时间不存在。这种是站点侧偶发，
+            //    直接 reload 重试即可恢复，最多重试 3 次；仍失败再原样报错。）---
             log('步骤 2: 进入下单确认页 #/order-confirm/' + GOODS_ID + '...');
-            await page.goto(`${SITE}/#/order-confirm/${GOODS_ID}`,
-                { waitUntil: 'domcontentloaded', timeout: 45000 });
-            await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
-            await sleep(2500);
+            let orderReady = false;
+            for (let retry = 1; retry <= 3; retry++) {
+                await page.goto(`${SITE}/#/order-confirm/${GOODS_ID}`,
+                    { waitUntil: 'domcontentloaded', timeout: 45000 });
+                await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
+                await sleep(2500);
+                const inputs = await page.locator('input').count();
+                const hasQq = await page.locator('input[placeholder="请输入QQ号码"]').count();
+                if (hasQq > 0) { orderReady = true; break; }
+                if (retry === 3) {
+                    log('   ⚠️ 下单页 3 次重试仍无 QQ 输入框（站点前端渲染异常），中止');
+                    throw new Error('下单页渲染失败: QQ 输入框未出现（站点前端异常）');
+                }
+                log(`   第 ${retry} 次重试：下单页渲染失败（input 总数=${inputs}），reload 再试...`);
+                await sleep(1000);
+            }
 
             // --- 3. 填 QQ ---
             log('步骤 3: 填写 QQ 号...');
