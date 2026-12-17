@@ -554,6 +554,13 @@ async function main() {
                 }
             });
 
+            // 收集页面 console 报错，用于站点前端异常时在日志里留证据
+            const consoleErrors = [];
+            page.on('console', (m) => {
+                if (m.type() === 'error') consoleErrors.push(String(m.text()).slice(0, 200));
+            });
+            page.on('pageerror', (e) => consoleErrors.push('pageerror: ' + String(e.message).slice(0, 200)));
+
             if (DRY_RUN) {
                 await page.route('**/api/add', async (route) => {
                     await route.fulfill({
@@ -651,18 +658,47 @@ async function main() {
                 captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api, captchaMode);
                 log(`   验证码流程结束: add=${captchaResult && captchaResult.add ? JSON.stringify(captchaResult.add) : '无响应'}`);
             } else {
-                log('步骤 4: 未出现验证码，直接等待下单响应...');
-                // --- 5. 等结果 ---
-                // 站点 /api/add 响应实测可达 10-20 秒（与 PreviewPrice 同量级的延迟），
-                // 之前只等 30 秒且不区分「超时」与「真失败」，会把慢响应误报成「领取失败 null」。
-                log('步骤 5: 等待服务器响应...');
-                let addGot = false;
-                for (let i = 0; i < 60; i++) {   // 最多等 60 秒
-                    await sleep(1000);
-                    if (api.add) { addGot = true; break; }
+                log('步骤 4: 未出现验证码，持续复查验证码是否出现...');
+                // 站点偶发静默拦截（不给验证码、也不发 /api/add，如 CI 数据中心 IP 被风控）时，
+                // 验证码可能延迟很久才出现（实测本地最多 46 秒后才不出现）。
+                // 旧逻辑等满 60 秒不复查就直接超时判定失败，会错过「验证码延迟出现」的情况。
+                // 现在每 3 秒复查一次，一旦出现就立即转 OCR 流程。
+                let captchaSeen = false;
+                const startNoCaptcha = Date.now();
+                const waitTimeout = 90 * 1000;   // 最多等 90 秒（比原 60 秒更长，给延迟出现留窗口）
+                for (let i = 0; i < 30; i++) {
+                    await sleep(3000);
+                    if (Date.now() - startNoCaptcha > waitTimeout) break;
+                    if (await detectCaptchaMode(page, 1000)) { captchaSeen = true; break; }
                 }
-                if (!addGot) {
-                    log(`   ⚠️ 等待 ${60} 秒仍未收到 /api/add 响应（站点响应超时）`);
+                if (captchaSeen) {
+                    log('步骤 4: 复查到验证码（延迟出现），转 OCR 识别流程...');
+                    captchaMode = await detectCaptchaMode(page, 15000);
+                    // ⚠️ 关键：验证码延迟出现时，弹窗/抽屉可能还没渲染完（.captcha-input 在 DOM 里
+                    //    但不可见），直接 fill 会超时。先等输入框真正可见，再走 OCR 填码。
+                    try {
+                        await page.locator('.captcha-input').first().waitFor({ state: 'visible', timeout: 15000 });
+                    } catch (_) {
+                        log('   ⚠️ 验证码输入框 15 秒内仍不可见，仍尝试 OCR');
+                    }
+                    captchaResult = await solveCaptchaAndClaim(page, context, qq, claimBtn, api, captchaMode);
+                    log(`   验证码流程结束: add=${captchaResult && captchaResult.add ? JSON.stringify(captchaResult.add) : '无响应'}`);
+                } else {
+                    log(`步骤 4: 持续等待 ${Math.round(waitTimeout / 1000)} 秒仍未出现验证码`);
+                    if (consoleErrors.length) {
+                        log('   页面 console 报错（便于定位站点前端异常）:');
+                        consoleErrors.forEach((e) => log('     ' + e));
+                    }
+                    log('步骤 5: 等待服务器响应...');
+                    // 等结果（最多 60 秒）
+                    let addGot = false;
+                    for (let j = 0; j < 60; j++) {
+                        await sleep(1000);
+                        if (api.add) { addGot = true; break; }
+                    }
+                    if (!addGot) {
+                        log(`   ⚠️ 等待 ${60} 秒仍未收到 /api/add 响应（站点响应超时）`);
+                    }
                 }
             }
 
